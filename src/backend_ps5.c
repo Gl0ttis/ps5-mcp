@@ -638,31 +638,10 @@ static pid_t sui_find_pid(void)
     free(buf); return found;
 }
 
-static uint64_t sui_find_eboot(pid_t pid)
-{
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
-    size_t sz = 0; sysctl(mib, 4, NULL, &sz, NULL, 0);
-    uint8_t *buf = malloc(sz + 0x10000); sz += 0x10000;
-    if (!buf) return 0;
-    sysctl(mib, 4, buf, &sz, NULL, 0);
-    uint64_t base = 0, best = 0;
-    for (size_t off = 0; off + sizeof(struct kinfo_vmentry) <= sz;) {
-        const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)(buf + off);
-        if (kv->kve_structsize <= 0) break;
-        if ((kv->kve_protection & KVME_PROT_EXEC) &&
-            (kv->kve_end - kv->kve_start) > best) {
-            best = kv->kve_end - kv->kve_start;
-            base = kv->kve_start;
-        }
-        off += kv->kve_structsize;
-    }
-    free(buf); return base;
-}
-
-/* Every executable mapping of at least 1 MB, in address order. sui_find_eboot
- * assumes the main executable is the largest of them, which holds on 13.20 but
- * not on 12.02: there SceShellUI's eboot (0x400000, ~13 MB) is smaller than one
- * of its libraries, so the signature scans must be able to try the others. */
+/* Every executable mapping of at least 1 MB, in address order. The largest is
+ * typically the eboot, which holds on 13.20 but not on 12.02: there SceShellUI's
+ * eboot (0x400000, ~13 MB) is smaller than one of its libraries, so the
+ * signature scans must be able to try the others. */
 static int sui_exec_regions(pid_t pid, uint64_t *st, uint64_t *en, int max)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
@@ -684,7 +663,7 @@ static int sui_exec_regions(pid_t pid, uint64_t *st, uint64_t *en, int max)
     return n;
 }
 
-/* Signature-scan SceShellUI's eboot text for sceScreenshotCaptureForCoreDump.
+/* Signature-scan an executable mapping for sceScreenshotCaptureForCoreDump.
  * The function sets the compose config at ctx+0x854 = 0x93 (flags) and
  * ctx+0x858 = 0x03 (mode-3, 720p default) via a single `mov r?, 0x300000093`
  * instruction. We find that instruction and patch the mode byte to 0x05 for
@@ -693,7 +672,7 @@ static int sui_exec_regions(pid_t pid, uint64_t *st, uint64_t *en, int max)
  *
  * Returns the function entry VA, or 0 if not found. *out_mode_byte_va gets
  * the VA of the mode byte we need to patch. */
-static uint64_t sui_scan_coredump_fn(pid_t pid, uint64_t eboot, uint64_t ebsize,
+static uint64_t sui_scan_coredump_fn(pid_t pid, uint64_t base, uint64_t size,
                                       uint64_t *out_mode_byte_va)
 {
     if (out_mode_byte_va) *out_mode_byte_va = 0;
@@ -704,12 +683,12 @@ static uint64_t sui_scan_coredump_fn(pid_t pid, uint64_t eboot, uint64_t ebsize,
     const size_t CHUNK = 0x10000;
     uint8_t *buf = malloc(CHUNK + 16);
     if (!buf) return 0;
-    uint64_t scan_end = ebsize ? ebsize : 0x400000;
+    uint64_t scan_end = size ? size : 0x400000;
     uint64_t match_va = 0;
     for (uint64_t off = 0; off + 10 < scan_end; off += CHUNK - 16) {
         size_t n = CHUNK;
         if (off + n > scan_end) n = (size_t)(scan_end - off);
-        if (kernel_proc_copyout(pid, (intptr_t)(eboot + off), buf, n) != 0) continue;
+        if (kernel_proc_copyout(pid, (intptr_t)(base + off), buf, n) != 0) continue;
         for (size_t i = 0; i + 10 <= n; i++) {
             /* Pattern: 48 B? 93 00 00 00 (03|05) 00 00 00
              * = mov r?, 0x?00000093 — accept either pristine (03) or
@@ -720,7 +699,7 @@ static uint64_t sui_scan_coredump_fn(pid_t pid, uint64_t eboot, uint64_t ebsize,
             if (buf[i+3] || buf[i+4] || buf[i+5]) continue;
             if (buf[i+6] != 0x03 && buf[i+6] != 0x05) continue;
             if (buf[i+7] || buf[i+8] || buf[i+9]) continue;
-            match_va = eboot + off + i;
+            match_va = base + off + i;
             if (out_mode_byte_va) *out_mode_byte_va = match_va + 6;
             goto found;
         }
@@ -749,28 +728,28 @@ found:
  * hook is skipped in favor of the deterministic formula; we only need DAT.
  *
  * Returns 0 on success and sets *out_dat_va to DAT's VA. */
-static int sui_scan_vt10_dat(pid_t pid, uint64_t eboot, uint64_t ebsize,
+static int sui_scan_vt10_dat(pid_t pid, uint64_t base, uint64_t size,
                               uint64_t *out_dat_va)
 {
     if (out_dat_va) *out_dat_va = 0;
     const size_t CHUNK = 0x10000;
     uint8_t *buf = malloc(CHUNK + 16);
     if (!buf) return -1;
-    uint64_t scan_end = ebsize ? ebsize : 0x400000;
+    uint64_t scan_end = size ? size : 0x400000;
     for (uint64_t off = 0; off + 10 < scan_end; off += CHUNK - 16) {
         size_t n = CHUNK;
         if (off + n > scan_end) n = (size_t)(scan_end - off);
-        if (kernel_proc_copyout(pid, (intptr_t)(eboot + off), buf, n) != 0) continue;
+        if (kernel_proc_copyout(pid, (intptr_t)(base + off), buf, n) != 0) continue;
         for (size_t i = 0; i + 10 <= n; i++) {
             if (buf[i] != 0xF3 || buf[i+1] != 0x0F || buf[i+2] != 0xBC) continue;
             /* Within 0..6 bytes after: C1 E? 19 (SHL r32, 0x19) */
             for (size_t j = i + 4; j <= i + 10 && j + 3 <= n; j++) {
                 if (buf[j] != 0xC1 || (buf[j+1] & 0xF8) != 0xE0 || buf[j+2] != 0x19)
                     continue;
-                uint64_t tzcnt_va = eboot + off + i;
+                uint64_t tzcnt_va = base + off + i;
                 /* Walk back 0x40 bytes for the DAT load */
                 uint8_t back[0x100];
-                uint64_t back_start = tzcnt_va > 0x100 ? tzcnt_va - 0x100 : eboot;
+                uint64_t back_start = tzcnt_va > 0x100 ? tzcnt_va - 0x100 : base;
                 size_t back_len = (size_t)(tzcnt_va - back_start);
                 if (kernel_proc_copyout(pid, (intptr_t)back_start, back, back_len) != 0)
                     break;
@@ -828,10 +807,6 @@ static int sui_trigger_compose(cJSON *report, uint64_t *out_shm_base)
         return -1;
     }
     cJSON_AddNumberToObject(report, "sui_pid", target);
-    if (!sui_find_eboot(target)) {
-        cJSON_AddStringToObject(report, "err", "could not find SceShellUI eboot base");
-        return -1;
-    }
 
     /* Per-SceShellUI-PID cache: scanned offsets AND the 4 KB scratch we
      * mmap into SceShellUI for the path string. Reusing scratch avoids
@@ -860,6 +835,7 @@ static int sui_trigger_compose(cJSON *report, uint64_t *out_shm_base)
          * the other large ones in address order (the eboot on 12.02). */
         uint64_t rst[64], ren[64];
         const int nreg = sui_exec_regions(target, rst, ren, 64);
+        cJSON_AddNumberToObject(report, "exec_regions", (double)nreg);
         if (nreg == 0) {
             cJSON_AddStringToObject(report, "err", "no large executable mapping in SceShellUI");
             return -1;
