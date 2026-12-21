@@ -1298,29 +1298,45 @@ int backend_proc_detail(pid_t pid, cJSON *obj, bool threads, bool vmmap, bool fi
             cJSON_AddStringToObject(obj, "threads_error", strerror(errno));
         free(buf);
     }
-    if (vmmap)
+    /* Always scan vmmap for the text base (first executable segment). */
     {
         int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid};
         size_t size = 0;
         uint8_t *buf = sysctl_alloc(mib, 4, &size);
-        cJSON *arr = cJSON_AddArrayToObject(obj, "memory_map");
+        uint64_t text_base = 0;
+        bool text_found = false;
+        cJSON *arr = vmmap ? cJSON_AddArrayToObject(obj, "memory_map") : NULL;
         int shown = 0;
-        for (size_t off = 0; buf && off < size && shown < 1000;)
+        for (size_t off = 0; buf && off < size && (!text_found || (vmmap && shown < 1000));)
         {
             const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)(buf + off);
             if (kv->kve_structsize <= 0)
                 break;
             off += (size_t)kv->kve_structsize;
-            char line[PATH_MAX + 96];
-            snprintf(line, sizeof(line), "%012llx-%012llx %c%c%c %s",
-                     (unsigned long long)kv->kve_start, (unsigned long long)kv->kve_end,
-                     kv->kve_protection & KVME_PROT_READ ? 'r' : '-',
-                     kv->kve_protection & KVME_PROT_WRITE ? 'w' : '-',
-                     kv->kve_protection & KVME_PROT_EXEC ? 'x' : '-', kv->kve_path);
-            cJSON_AddItemToArray(arr, cJSON_CreateString(line));
-            shown++;
+            if (!text_found && (kv->kve_protection & KVME_PROT_EXEC))
+            {
+                text_base = kv->kve_start;
+                text_found = true;
+            }
+            if (arr)
+            {
+                char line[PATH_MAX + 96];
+                snprintf(line, sizeof(line), "%012llx-%012llx %c%c%c %s",
+                         (unsigned long long)kv->kve_start, (unsigned long long)kv->kve_end,
+                         kv->kve_protection & KVME_PROT_READ ? 'r' : '-',
+                         kv->kve_protection & KVME_PROT_WRITE ? 'w' : '-',
+                         kv->kve_protection & KVME_PROT_EXEC ? 'x' : '-', kv->kve_path);
+                cJSON_AddItemToArray(arr, cJSON_CreateString(line));
+                shown++;
+            }
         }
-        if (buf == NULL)
+        if (text_found)
+        {
+            char hex[24];
+            snprintf(hex, sizeof(hex), "0x%llx", (unsigned long long)text_base);
+            cJSON_AddStringToObject(obj, "text_base", hex);
+        }
+        if (buf == NULL && vmmap)
             cJSON_AddStringToObject(obj, "memory_map_error", strerror(errno));
         free(buf);
     }

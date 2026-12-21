@@ -244,7 +244,8 @@ static const tool_def_t k_tools[] = {
         "process_info",
         "Process details",
         "Details of one process: its threads (name, state, CPU time), and optionally its "
-        "memory map and open files.",
+        "memory map and open files. Always includes text_base (the ASLR-adjusted base "
+        "address of the first executable segment).",
         "{'type':'object','properties':{"
         "'pid':{'type':'integer'},'name':{'type':'string','description':'Exact process name, "
         "when pid is not given.'},"
