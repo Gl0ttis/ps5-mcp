@@ -323,16 +323,17 @@ void http_kick_listener(void)
 
 static int open_listener(uint16_t port)
 {
-    const int server = socket(AF_INET, SOCK_STREAM, 0);
+    const int server = socket(AF_INET6, SOCK_STREAM, 0);
     if (server < 0)
         return -1;
-    int one = 1;
+    int one = 1, zero = 0;
     setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr;
+    setsockopt(server, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+    struct sockaddr_in6 addr;
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_any;
+    addr.sin6_port = htons(port);
     if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(server, 16) != 0)
     {
         const int saved = errno;
@@ -343,8 +344,26 @@ static int open_listener(uint16_t port)
     return server;
 }
 
+static void peer_to_string(const struct sockaddr *sa, char *buf, size_t len)
+{
+    if (sa->sa_family == AF_INET6)
+    {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+        inet_ntop(AF_INET6, &s6->sin6_addr, buf, len);
+    }
+    else if (sa->sa_family == AF_INET)
+    {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+        inet_ntop(AF_INET, &s4->sin_addr, buf, len);
+    }
+    else
+    {
+        snprintf(buf, len, "?");
+    }
+}
+
 /* Hand an accepted connection to its own thread. */
-static void dispatch(int fd, const struct sockaddr_in *peer, const pthread_attr_t *attr)
+static void dispatch(int fd, const struct sockaddr *peer, const pthread_attr_t *attr)
 {
     if (atomic_fetch_add(&g_active, 1) >= HTTP_MAX_CONNECTIONS)
     {
@@ -361,7 +380,7 @@ static void dispatch(int fd, const struct sockaddr_in *peer, const pthread_attr_
         return;
     }
     c->fd = fd;
-    inet_ntop(AF_INET, &peer->sin_addr, c->peer, sizeof(c->peer));
+    peer_to_string(peer, c->peer, sizeof(c->peer));
     pthread_t thread;
     if (pthread_create(&thread, attr, connection_thread, c) != 0)
     {
@@ -393,7 +412,7 @@ static bool accept_loop(int server, const pthread_attr_t *attr)
             log_msg("listening socket failed (revents 0x%x)", (unsigned)p.revents);
             return true;
         }
-        struct sockaddr_in peer;
+        struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);
         const int fd = accept(server, (struct sockaddr *)&peer, &peer_len);
         if (fd < 0)
@@ -408,7 +427,7 @@ static bool accept_loop(int server, const pthread_attr_t *attr)
             return true;
         }
         aborted = 0;
-        dispatch(fd, &peer, attr);
+        dispatch(fd, (const struct sockaddr *)&peer, attr);
     }
     return false;
 }
